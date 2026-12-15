@@ -36,7 +36,7 @@ Requirements: Visual Studio 2022 with the C++ workload, CMake 3.25 or newer, and
 
 The build also needs C++ SDK headers for the game. They are not part of this repository. Pass their location with
 `QD_SDK` (the folder that contains `SDK.hpp` and the `SDK` directory); without it the build looks in `sdk/CppSDK`
-next to `src`.
+next to `src`. The headers have to come from the same game build the mod will run on: a game update can move class fields, and the mod checks the ones it uses when a session starts and switches enemy sync off when they do not match.
 
 The mod finds the engine addresses at run time and writes them into the SDK's `Offsets` table, so that table has to
 be made of variables. Two edits in the SDK headers, once per set of headers:

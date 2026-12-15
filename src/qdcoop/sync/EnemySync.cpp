@@ -39,6 +39,9 @@
 
 #include "imgui.h"
 
+#if QD_DEV
+extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*, char*, unsigned long);
+#endif
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -3184,11 +3187,112 @@ void EndSession(bool wasHost) {
     QD_INFO(kTag, "session ended ({}): released {} enemies", wasHost ? "host" : "client", released);
 }
 
+// ------------------------------------------------------------------ layout guard (1.0.7)
+// The mod reads and writes fields of the game's Blueprint classes at offsets compiled in from the SDK headers. A game
+// update that adds a variable to one of those classes moves everything after it: on 2026-12-15 EnemyBase_C grew by 8
+// bytes in front of HP, 1.0.6 wrote enemy HP into what had become the TargetPlayer pointer, and the game crashed a
+// few seconds after a session started. Before enemy sync does anything, every field it touches directly is looked up
+// by name in the running game and compared with the compiled offset. On a mismatch enemy sync stays off (all its
+// hooks pass through), the player is told to update, and the game keeps running - so the in-game update still works.
+struct LayoutField {
+    const char* cls;
+    const char* field;
+    size_t      compiled;
+};
+#define QD_LAYOUT(path, type, member) {path, #member, offsetof(type, member)}
+const LayoutField kLayoutFields[] = {
+    QD_LAYOUT("/Game/Enemies/EnemyBase.EnemyBase_C", SDK::AEnemyBase_C, HP),
+    QD_LAYOUT("/Game/Enemies/EnemyBase.EnemyBase_C", SDK::AEnemyBase_C, InTrapMode),
+    QD_LAYOUT("/Game/Enemies/EnemyBase.EnemyBase_C", SDK::AEnemyBase_C, Data),
+    QD_LAYOUT("/Game/Enemies/EnemyBase.EnemyBase_C", SDK::AEnemyBase_C, OwningSpawner),
+    QD_LAYOUT("/Game/Enemies/EnemySpawner.EnemySpawner_C", SDK::AEnemySpawner_C, CurrentManagedEnemy),
+    QD_LAYOUT("/Game/Enemies/EnemySpawner.EnemySpawner_C", SDK::AEnemySpawner_C, MaxSpawnDistance),
+    QD_LAYOUT("/Game/Enemies/EnemySpawner.EnemySpawner_C", SDK::AEnemySpawner_C, PlayerDistanceDespawnCheck),
+    QD_LAYOUT("/Game/Enemies/EnemySpawner.EnemySpawner_C", SDK::AEnemySpawner_C, InSpawnAttemptLoop),
+    QD_LAYOUT("/Game/Enemies/EnemySpawner.EnemySpawner_C", SDK::AEnemySpawner_C, BehaviourMode),
+    QD_LAYOUT("/Game/Enemies/EnemySpawner.EnemySpawner_C", SDK::AEnemySpawner_C, PairedBossSpawners),
+    QD_LAYOUT("/Game/Enemies/Shared/EnemyData.EnemyData_C", SDK::UEnemyData_C, HP),
+    QD_LAYOUT("/Game/Enemies/Shared/EnemyData.EnemyData_C", SDK::UEnemyData_C, Boss),
+    QD_LAYOUT("/Game/Player/FS_PlayerChar.FS_PlayerChar_C", SDK::AFS_PlayerChar_C, IsDead),
+    QD_LAYOUT("/Game/Player/FS_PlayerChar.FS_PlayerChar_C", SDK::AFS_PlayerChar_C, Health),
+    QD_LAYOUT("/Script/QueensDomain.FS_EnemyCharacterBase", SDK::AFS_EnemyCharacterBase, bIsAIDisabled),
+    QD_LAYOUT("/Script/QueensDomain.FS_EnemyCharacterBase", SDK::AFS_EnemyCharacterBase, CurrentStateIndex),
+};
+#undef QD_LAYOUT
+
+enum class Layout { Unknown, Ok, Broken };
+Layout g_layout = Layout::Unknown;
+bool   g_layoutChecked[std::size(kLayoutFields)] = {};
+double g_layoutNextTry = 0;
+bool   g_layoutToastShown = false;
+
+// -1: class not loaded yet; -2: no such property; otherwise the offset in the running game.
+int RuntimeOffset(const char* classPath, const char* field) {
+    SDK::UClass* cls = ue::FindClass(classPath);
+    if (!Valid(cls)) return -1;
+    for (SDK::FField* f = cls->ChildProperties; f; f = f->Next) {
+        if (!f->ClassPrivate) continue;
+        if (ue::ToString(f->Name) != field) continue;
+        return static_cast<SDK::FProperty*>(f)->Offset;
+    }
+    return -2;
+}
+
+Layout CheckLayout() {
+    if (g_layout == Layout::Broken) return g_layout;
+    const double now = Now();
+    if (g_layout == Layout::Ok || now < g_layoutNextTry) return g_layout;
+    g_layoutNextTry = now + 2.0;
+    bool allKnown = true;
+    for (size_t i = 0; i < std::size(kLayoutFields); ++i) {
+        if (g_layoutChecked[i]) continue;
+        const LayoutField& lf = kLayoutFields[i];
+        const int off = RuntimeOffset(lf.cls, lf.field);
+        if (off == -1) {   // Blueprint classes load with the first level
+            allKnown = false;
+            continue;
+        }
+        g_layoutChecked[i] = true;
+        size_t compiled = lf.compiled;
+#if QD_DEV
+        // Dev: environment variable QDCOOP_LAYOUTTEST pretends the first field moved, to exercise the guard.
+        if (i == 0 && GetEnvironmentVariableA("QDCOOP_LAYOUTTEST", nullptr, 0) != 0) compiled += 8;
+#endif
+        if (off < 0 || static_cast<size_t>(off) != compiled) {
+            QD_ERROR(kTag, "game layout changed: {}.{} is at 0x{:X} in this game, this build expects 0x{:X}. Enemy sync is off; "
+                           "update Knights' Domain.",
+                     lf.cls, lf.field, off < 0 ? 0 : off, compiled);
+            g_layout = Layout::Broken;
+        }
+    }
+    // A class that never loads would leave the answer open for ever: say so once, a minute in.
+    static double firstTry = now;
+    static bool waitingLogged = false;
+    if (!allKnown && !waitingLogged && now - firstTry > 60.0 && S().active) {
+        waitingLogged = true;
+        for (size_t i = 0; i < std::size(kLayoutFields); ++i)
+            if (!g_layoutChecked[i]) QD_WARN(kTag, "game layout: {} not loaded yet, {} unchecked", kLayoutFields[i].cls, kLayoutFields[i].field);
+    }
+    if (g_layout != Layout::Broken && allKnown) {
+        g_layout = Layout::Ok;
+        QD_INFO(kTag, "game layout verified ({} fields)", std::size(kLayoutFields));
+    }
+    return g_layout;
+}
+
 // Session / role / slot bookkeeping. Runs at the top of Tick AND before every network handler: the first messages of
 // a session (Welcome + owner table) can arrive in the same frame, before our ticker has seen the session start.
 void RefreshSession() {
     auto& s = S();
-    const bool inSession = coop::InSession();
+    bool inSession = coop::InSession();
+    if (inSession && CheckLayout() == Layout::Broken) {
+        if (!g_layoutToastShown) {
+            g_layoutToastShown = true;
+            ui::Toast(ui::Tr("toast.layout_changed"), ui::ToastKind::Error, 20.0f);
+        }
+        inSession = false;   // enemy sync stays off: every hook passes through
+    }
+    if (!coop::InSession()) g_layoutToastShown = false;
     const bool host = coop::IsHost();
     const auto slot = coop::LocalSlot();
     const uint8_t localSlot = slot ? *slot : 0;
