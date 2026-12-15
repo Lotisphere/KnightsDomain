@@ -110,7 +110,8 @@ bool Eq(const MsgInteractResult& a, const MsgInteractResult& b) {
     return a.requestId == b.requestId && a.outcome == b.outcome;
 }
 bool Eq(const MsgHpScale& a, const MsgHpScale& b) {
-    return a.normal == b.normal && a.elite == b.elite && a.boss == b.boss && a.playerCount == b.playerCount;
+    return a.normal == b.normal && a.elite == b.elite && a.boss == b.boss && a.playerCount == b.playerCount &&
+           a.damage == b.damage;
 }
 bool Eq(const MsgSummon& a, const MsgSummon& b) {
     return Eq(a.pos, b.pos) && a.yaw == b.yaw && a.areaName == b.areaName;
@@ -311,7 +312,7 @@ void TestRoundTrips() {
     notify.flags = kDamageHitNotifyOnly;
     RoundTrip("DamageRequest(notify)", notify, MsgType::DamageRequest);
 
-    CHECK(kProtocolVersion == 5);   // v5: EnemyBlob / Interacted
+    CHECK(kProtocolVersion == 9);   // v8: Party; v7: Call; v6: WorldFlags in use, Hazard
     CHECK(static_cast<uint8_t>(MsgType::EnemyOwner) == 45);
     MsgEnemyOwner eo;
     eo.enemyId = 0x0123456789ABCDEFull;
@@ -343,6 +344,7 @@ void TestRoundTrips() {
     hs.elite = 1.18f;
     hs.boss = 1.25f;
     hs.playerCount = 2;
+    hs.damage = 1.25f;
     RoundTrip("HpScale", hs, MsgType::HpScale);
 
     MsgSummon su;
@@ -350,6 +352,81 @@ void TestRoundTrips() {
     su.yaw = 90.f;
     su.areaName = "300_LIB";
     RoundTrip("Summon", su, MsgType::Summon);
+    {
+        MsgHazard hz;
+        hz.enemyId = 0x1122334455667788ull;
+        hz.ownerSlot = 2;
+        hz.flags = 5;
+        hz.classPath = "/Game/Enemies/Mossy/Mossy_Arrow_Projectile.Mossy_Arrow_Projectile_C";
+        hz.pos = {1, 2, 3};
+        hz.rot = {4, 5, 6};
+        hz.scale = {1, 1, 2};
+        hz.layout = 0xABCD1234;
+        hz.vars = {1, 0, 7, 255};
+        hz.guid = {9, 8, 7, 6};
+        const auto bytes = Encode(hz);
+        MsgHazard back;
+        CHECK(PeekType(bytes.data(), bytes.size()) == MsgType::Hazard);
+        CHECK(Decode(bytes.data(), bytes.size(), back));
+        CHECK(back.enemyId == hz.enemyId && back.ownerSlot == 2 && back.flags == 5 && back.classPath == hz.classPath);
+        CHECK(back.pos.z == 3 && back.rot.y == 5 && back.scale.z == 2 && back.layout == hz.layout);
+        CHECK(back.vars == hz.vars && back.guid == hz.guid);
+        CHECK(!Decode(bytes.data(), bytes.size() - 1, back));
+        MsgWorldFlags wf;
+        wf.full = true;
+        wf.flags = {{"g0123456789ABCDEF0123456789ABCDEF", 1}, {"nTotalChestsOpened", 3}};
+        const auto wb = Encode(wf);
+        MsgWorldFlags wback;
+        CHECK(Decode(wb.data(), wb.size(), wback) && wback.full && wback.flags.size() == 2 && wback.flags[1].value == 3);
+        MsgCall ca;
+        ca.ownerSlot = 1;
+        ca.target = kCallEnemy;
+        ca.enemyId = 0x0102030405060708ull;
+        ca.actorPath = "/Game/RuinsLevel/Maps/300_LIB.300_LIB:PersistentLevel.NecroBossDoor_SM";
+        ca.fnPath = "/Game/Enemies/Necronomicon/Necro_Boss_Door.Necro_Boss_Door_C:EnableDoor";
+        ca.senderPos = {10, 20, 30};
+        ca.params = {3, 1, 0, 9};
+        const auto cb = Encode(ca);
+        MsgCall cback;
+        CHECK(PeekType(cb.data(), cb.size()) == MsgType::Call);
+        CHECK(Decode(cb.data(), cb.size(), cback));
+        CHECK(cback.ownerSlot == 1 && cback.target == kCallEnemy && cback.enemyId == ca.enemyId);
+        CHECK(cback.actorPath == ca.actorPath && cback.fnPath == ca.fnPath && cback.senderPos.y == 20 && cback.params == ca.params);
+        CHECK(!Decode(cb.data(), cb.size() - 1, cback));
+        ca.target = 7;
+        const auto bad = Encode(ca);
+        CHECK(!Decode(bad.data(), bad.size(), cback));
+
+        MsgParty pa;
+        pa.kind = PartyKind::TradeOffer;
+        pa.fromSlot = 2;
+        pa.toSlot = 1;
+        pa.id = 77;
+        pa.arg = -3;
+        pa.a = 5;
+        pa.pos = {1, 2, 3};
+        pa.text = "/Game/Items/Consumables/Herb.Herb";
+        pa.items = {{"/Game/Items/Consumables/Herb.Herb", 3}, {"/Game/Items/Consumables/Potion.Potion", 1}};
+        const auto pb = Encode(pa);
+        MsgParty pback;
+        CHECK(PeekType(pb.data(), pb.size()) == MsgType::Party);
+        CHECK(Decode(pb.data(), pb.size(), pback));
+        CHECK(pback.kind == PartyKind::TradeOffer && pback.fromSlot == 2 && pback.toSlot == 1 && pback.id == 77);
+        CHECK(pback.arg == -3 && pback.a == 5 && pback.pos.z == 3 && pback.text == pa.text);
+        CHECK(pback.items.size() == 2 && pback.items[1].count == 1 && pback.items[0].path == pa.items[0].path);
+        CHECK(!Decode(pb.data(), pb.size() - 1, pback));
+        pa.toSlot = kPartyAll;
+        pa.items.clear();
+        const auto pall = Encode(pa);
+        CHECK(Decode(pall.data(), pall.size(), pback) && pback.toSlot == kPartyAll && pback.items.empty());
+        pa.toSlot = 9;
+        const auto pbad = Encode(pa);
+        CHECK(!Decode(pbad.data(), pbad.size(), pback));
+        pa.toSlot = 1;
+        pa.kind = static_cast<PartyKind>(9);
+        const auto pbad2 = Encode(pa);
+        CHECK(!Decode(pbad2.data(), pbad2.size(), pback));
+    }
 
     // Range checks.
     {

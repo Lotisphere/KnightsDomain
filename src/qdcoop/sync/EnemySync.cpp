@@ -27,6 +27,7 @@
 #include "SDK/FS_PlayerChar_parameters.hpp"
 
 #include "qdcoop/sync/EnemySync.h"
+#include "qdcoop/sync/BossSync.h"
 
 #include "qdcoop/core/Config.h"
 #include "qdcoop/core/Core.h"
@@ -34,6 +35,7 @@
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
 #include "qdcoop/sync/Coop.h"
+#include "qdcoop/sync/Party.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
 
@@ -77,12 +79,21 @@ constexpr const char* kFnStartAttackState = "/Script/QueensDomain.FS_EnemyCharac
 constexpr const char* kFnTryApplyDamage   = "/Game/Enemies/EnemyBase.EnemyBase_C:TryApplyDamage";
 constexpr const char* kFnManagedDied      = "/Game/Enemies/EnemySpawner.EnemySpawner_C:ManagedEnemyDied";
 constexpr const char* kFnBossBarOn        = "/Game/Player/FS_PlayerChar.FS_PlayerChar_C:ActivateBossHPBar";
+constexpr const char* kFnLocalPlayerDamage = "/Game/Player/FS_PlayerChar.FS_PlayerChar_C:TryApplyDamage";
 constexpr const char* kFnBossBarOff       = "/Game/Player/FS_PlayerChar.FS_PlayerChar_C:DeactivateBossHPBar";
 // Trap mode (EnemyBase.InTrapMode): skeletons lying in pieces, the Grave Guardian kneeling at its shrine. Only the
 // machine whose copy rises calls ActivateTrap, so the rise is shared (EnemyEvent Woke + EnemyState flag bit4).
 constexpr const char* kFnActivateTrap     = "/Game/Enemies/EnemyBase.EnemyBase_C:ActivateTrap";
 constexpr const char* kFnActivateEnemyAI  = "/Game/Enemies/EnemyBase.EnemyBase_C:ActivateEnemyAI";
 constexpr const char* kFnEnterTrapMode    = "/Game/Enemies/EnemyBase.EnemyBase_C:EnterTrapMode";
+// EnemyBase's chase: CreateMoveToProxyObject(TargetActor = GetChaseTarget()), and GetChaseTarget just returns the
+// TargetPlayer variable (always the local player). Its result is an OUT parameter, which a post hook cannot change,
+// so while it runs for a boss that fights a remote player, TargetPlayer holds that player's stand-in (the body
+// reads nothing else) and is put back right after.
+constexpr const char* kFnGetChaseTarget   = "/Game/Enemies/EnemyBase.EnemyBase_C:GetChaseTarget";
+// EnemyBase copies its native line-of-sight component (traced to the local player) into HasPlayerlos /
+// bPlayerIsSeen / SeenPlayerRange here, and CheckLOSFlagsForAttack only lets an attack start with HasPlayerlos.
+constexpr const char* kFnUpdateCanSeePlayer = "/Game/Enemies/EnemyBase.EnemyBase_C:UpdateCanSeePlayer";
 // BP attack functions that play their own montage and drive their own hitboxes from montage callbacks. Replaying the
 // generic attack montage (PlayAttack) on a follower shows the swing but deals no damage, so the owner sends
 // CustomAttack(index) and followers run the same function on their copy. Index = position in this table (wire value).
@@ -114,6 +125,8 @@ constexpr const char* kInteractFns[] = {
     "/Game/Enemies/WhaleKing/WhaleKing_SG/Whaleking_SZ_BP.Whaleking_SZ_BP_C:Interact",
     "/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:Interact",
 };
+constexpr const char* kFnBossLeftArena = "/Game/Enemies/WhaleKing/WhaleKing_SG/Whaleking_SZ_BP.Whaleking_SZ_BP_C:PlayerLeftArena";
+constexpr const char* kFnSpawnerTeleported = "/Game/Enemies/EnemySpawner.EnemySpawner_C:PlayerTeleported";
 constexpr const char* kSpawnerBlocked[] = {
     "/Game/Enemies/EnemySpawner.EnemySpawner_C:Respawn",
     "/Game/Enemies/EnemySpawner.EnemySpawner_C:RespawnEnemy",
@@ -146,11 +159,28 @@ constexpr float  kStatsInterval    = 0.25f;
 constexpr float  kRelevantRange    = 6000.0f;   // cm: enemies within 60 m of any player are synced / evaluated
 constexpr double kHitAggroSec      = 6.0;       // rule 1: the last hitter within this window owns the enemy
 constexpr double kOwnerSwitchSec   = 6.0;       // rule 4: min. time between two owner changes (not for hits)
+constexpr double kHostThereGraceSec = 4.0;       // host-run enemies: the host counts as there this long after it was seen (see hostThereAt)
 // Measured in a play test (662 changes, up to 19 per enemy): proximity hand-over needs a clear winner.
 constexpr float  kNearAssignRange  = 3000.0f;   // cm: "nearest" only hands an enemy to a player within 30 m of it
 constexpr float  kNearMarginCm     = 800.0f;    // ... who is at least 8 m closer than the current owner
 constexpr float  kNearMarginRatio  = 0.7f;      // ... and at most 70 % of the current owner's distance
 constexpr double kHitSwitchMinSec  = 3.0;       // hits: floor between two changes
+// Balance: an enemy only fights the machine that runs it, and every enemy starts on the host, so with two players side
+// by side the "clearly closer" rule above never fired and the host took every enemy of a group while the client was
+// left alone. An ordinary enemy that is not fighting yet (or only just started) now goes to the player with the fewest
+// enemies on them among the players about as close as the nearest one.
+constexpr float  kBalanceBandCm    = 700.0f;    // cm: players within this of the nearest player's distance count as near
+// Only the enemies that matter to the players are shared out: those fighting someone and those within this of a
+// player. Counting everything within 30 m handed the client the far, idle ones while every enemy actually attacking
+// stayed on the host (test: B owned three enemies 11 to 28 m away and took no hits). A fighting enemy may move as long
+// as the player it fights has not hit it lately (kHitAggroSec): someone fighting back keeps their enemy.
+constexpr float  kBalanceNearCm    = 1500.0f;
+constexpr int    kBalanceMinGap    = 2;         // move only when the owner has at least this many more enemies
+// A player who just arrived (teleport, fast travel, load) has no copies of the enemies around them yet: their machine
+// cannot run one handed to it (test: given 1 s after B arrived, taken back as silent 3 s later, the rest respawned
+// late on B and never attacked). Balance only hands enemies to a player who has been in one place this long.
+constexpr double kBalanceSettleSec = 6.0;
+constexpr float  kArriveJumpCm     = 1500.0f;   // a move this large between two looks is an arrival, not a walk
 // bosses / elites keep private Blueprint state per copy (phase counters, intro flags). Every hand-over risks a
 // repeated phase change, so they change owner rarely: a hit moves them at most every 12 s, proximity never while the
 // owner is alive and near.
@@ -166,6 +196,7 @@ constexpr float  kOwnerFightRange  = 2500.0f;   // cm: beyond this the owner is 
 // 1.0.6: 45 m was the size of the test arena. The main Whaleking's arena is far larger, players there were often more
 // than 45 m from the boss, the lock was dropped and the boss changed machine ten times in 90 s.
 constexpr float  kBossLockRange    = 9000.0f;
+constexpr double kBossLockIdleSec  = 8.0;       // a lock holder with no hit of their own this long hands it to the hitter
 constexpr double kRiseWatchSec     = 5.0;       // a dormant enemy is watched this long after ActivateTrap for its rise
 // 1.0.6 boss targets. A locked boss runs on one machine, and there the game's "target player" is always that
 // machine's player, so bosses only ever fought their owner. The owner now picks the target among all players near
@@ -271,6 +302,7 @@ struct Entry {
     uint8_t targetSlot = 0xFF;                     // owner: who the boss fights (0xFF = not chosen yet)
     uint8_t followTarget = 0xFF;                   // follower: who the owner's copy is attacking (1.0.6)
     bool    hostRun = false;                       // host: bosses and dormant-type enemies stay on the host (1.0.6)
+    double  hostThereAt = 0;                       // host: last time the host's player was within boss range of it
     double  targetSince = -100;
     uint8_t interactSlot = 0xFF;                   // host: who talked to it last
     double  interactAt = -100;
@@ -392,6 +424,7 @@ struct State {
     std::unordered_map<uint64_t, OwnerRec>       owners;   // session-scoped; survives world changes
     std::unordered_map<const void*, uint64_t>    byEnemy;
     std::unordered_map<const void*, uint64_t>    spawnerIds;
+    std::unordered_map<const void*, uint64_t>    aliases;   // copied boss adds -> the owner's id (EnemySyncAlias)
     std::unordered_map<uint64_t, const void*>    idOwner;   // id -> spawner (duplicate GUID detection)
     std::unordered_map<const void*, double>      spawnerAllowUntil;
     std::unordered_map<SDK::UEnemyData_C*, DataInfo> datas;   // NOT cleared on world change (assets outlive worlds)
@@ -530,7 +563,7 @@ bool IsFsPlayer(const SDK::UObject* a) {
     return a && Valid(pc) && a->IsA(pc);
 }
 bool LocalDead(SDK::ACharacter* ch) {
-    return IsFsPlayer(ch) && static_cast<SDK::AFS_PlayerChar_C*>(ch)->IsDead;
+    return IsFsPlayer(ch) && (static_cast<SDK::AFS_PlayerChar_C*>(ch)->IsDead || PartyLocalDowned());
 }
 
 float QueryMaxHp(SDK::AEnemyBase_C* en) {
@@ -571,8 +604,19 @@ bool EngagedLive(const SDK::AEnemyBase_C* en) { return en->bAggrod || en->bIsCha
 // clients can simulate enemies too, so they scale their own EnemyData with the host's HpScale multipliers.
 
 float PerPlayer(uint8_t tier) {
-    const auto& h = config::Get().hpScale;
+    const auto h = config::CurrentScaling().hp;   // the host's difficulty
     return tier == kBoss ? h.boss : tier == kElite ? h.elite : h.normal;
+}
+
+// Enemy damage to the local player (difficulty): the host's own setting, a client the one the host sent.
+float DamageMult() {
+    const auto& s = S();
+    if (!s.active) return 1.0f;
+    if (s.isHost) {
+        const int n = std::clamp(coop::PlayerCount(), 1, net::kMaxPlayers);
+        return std::max(0.1f, 1.0f + config::CurrentScaling().damage * static_cast<float>(n - 1));
+    }
+    return std::isfinite(s.hpScale.damage) ? std::clamp(s.hpScale.damage, 0.1f, 10.0f) : 1.0f;
 }
 
 float MultFor(uint8_t tier) {
@@ -595,9 +639,15 @@ uint8_t ClassTier(const SDK::UObject* en) {
     // Elite = minibosses and boss-class enemies without the EnemyData.Boss flag (e.g. Cocker_Boss_00, King_Fishman).
     // Boss adds (NecroZombie_BossAdd, Fisher_KingAdd) and bestiary dummies stay normal.
     const bool add = path.find("Add_") != std::string::npos || path.find("Bestiary") != std::string::npos;
-    const bool elite = !add && (path.find("Miniboss") != std::string::npos || path.find("Duo") != std::string::npos ||
-                                path.find("Boss") != std::string::npos || path.find("King_") != std::string::npos ||
-                                path.find("Lord_") != std::string::npos);
+    // bosses whose class names say nothing (no EnemyData.Boss flag, no boss bar before their intro)
+    static constexpr const char* kBossClasses[] = {
+        "Golem_WhiteTree", "MechaKnight_DualAxe_Mossy", "MechaKnight_MausLance", "DemonSpider_", "Hellbat_",
+        "Sipeha_BP", "Dragon_Ros", "Queen_BP", "Whaleking", "FishWifeEvil", "Necronomicon_BP", "JosamiBloodPool"};
+    bool named = false;
+    for (const char* w : kBossClasses) named = named || path.find(w) != std::string::npos;
+    const bool elite = !add && (named || path.find("Miniboss") != std::string::npos ||
+                                path.find("Duo") != std::string::npos || path.find("Boss") != std::string::npos ||
+                                path.find("King_") != std::string::npos || path.find("Lord_") != std::string::npos);
     const uint8_t t = elite ? kElite : kNormal;
     s.classTier[cls] = t;
     return t;
@@ -1125,6 +1175,12 @@ uint64_t SpawnerId(SDK::AEnemySpawner_C* sp) {
     return id;
 }
 
+// Id of a second same-class enemy of one spawner: the same on every machine.
+uint64_t TwinId(uint64_t spawnerId) {
+    const uint64_t v[2] = {spawnerId, 0x7477696E7477696EULL};
+    return ue::Fnv1a64(std::string_view(reinterpret_cast<const char*>(v), sizeof(v)));
+}
+
 // True when the entry now points at a different enemy actor than before (respawn / first sight).
 bool AttachEnemy(Entry& e, SDK::AEnemyBase_C* en) {
     bool changed = false;
@@ -1186,10 +1242,23 @@ void Rebuild(double now) {
                     QD_INFO(kTag, "{:016X}: second copy {} after a forced respawn, removed", it->second, ue::Name(en));
                     en->K2_DestroyActor();
                     continue;
+                } else if (Valid(owner.enemy) && owner.enemy->Class == en->Class) {
+                    // a second enemy of the spawner's class (a spawn-on-Activate spawner that had also been told to
+                    // respawn): an id derived from the spawner's, not from the actor's runtime name, which differs
+                    // per machine
+                    const uint64_t twin = TwinId(it->second);
+                    auto tw = s.entries.find(twin);
+                    if (tw == s.entries.end() || !Valid(tw->second.enemy) || tw->second.enemy == en ||
+                        tw->second.enemy->bDead || !byEnemy.contains(tw->second.enemy))
+                        id = twin;
                 }
             }
         }
-        if (!id) id = ue::Fnv1a64(ue::PathName(en));   // placed enemies: path names match across machines
+        if (!id) {
+            // placed enemies: path names match across machines; a boss's add copied from its owner: the owner's id
+            auto al = s.aliases.find(en);
+            id = al != s.aliases.end() ? al->second : ue::Fnv1a64(ue::PathName(en));
+        }
         Entry& e = s.entries[id];
         e.id = id;
         if (AttachEnemy(e, en)) newActors.push_back(id);
@@ -1232,8 +1301,22 @@ void Rebuild(double now) {
 
 // ------------------------------------------------------------------ players (relevance / nearest)
 
+double g_settledSince[net::kMaxPlayers] = {0, 0, 0, 0};   // balance: when each player last arrived somewhere
+SDK::FVector g_lastCandPos[net::kMaxPlayers];
+bool g_hasCandPos[net::kMaxPlayers] = {false, false, false, false};
+
+void NoteSettled(const Cand& c, double now) {
+    if (c.slot >= net::kMaxPlayers) return;
+    if (!g_hasCandPos[c.slot] || Dist(c.pos, g_lastCandPos[c.slot]) > kArriveJumpCm) g_settledSince[c.slot] = now;
+    g_lastCandPos[c.slot] = c.pos;
+    g_hasCandPos[c.slot] = true;
+}
+
 void BuildCandidates(double now) {
     auto& s = S();
+    for (bool& h : g_hasCandPos) h = false;   // a player missing from this build arrives again when back
+    for (const Cand& c : s.cands)
+        if (c.slot < net::kMaxPlayers) g_hasCandPos[c.slot] = true;
     s.cands.clear();
     SDK::ACharacter* ch = ue::LocalCharacter();
     if (Valid(ch)) s.cands.push_back({s.localSlot, ch->K2_GetActorLocation(), !LocalDead(ch)});
@@ -1251,6 +1334,7 @@ void BuildCandidates(double now) {
         if (!playersync::RemotePose(slot, feet, yaw)) continue;
         s.cands.push_back({slot, SDK::FVector(feet.x, feet.y, feet.z + kFeetToCenter), !rt.dead});
     }
+    for (const Cand& c : s.cands) NoteSettled(c, now);
 }
 
 bool NearAnyPlayer(const SDK::FVector& p, float range) {
@@ -1327,6 +1411,34 @@ void HostLinkBossPairs() {
     }
 }
 
+// Rule 2a: the player an ordinary enemy should go to for balance, or 0xFF to leave it (see kBalanceNearCm). The pick
+// is the settled living player with the fewest enemies among those about as close to it as the nearest one.
+uint8_t BalancePick(const SDK::FVector& pos, Entry& e, uint8_t cur, const int* load, double now) {
+    auto& s = S();
+    if (e.hostRun || cur >= net::kMaxPlayers || !CandAlive(cur)) return 0xFF;
+    const bool fighting = Engaged(e, e.enemy, cur, now);
+    if (fighting && now - e.hitAt[cur] < kHitAggroSec) return 0xFF;   // its player is fighting back: keep
+    const Cand* nearest = NearestCand(pos, e, now);
+    if (!nearest) return 0xFF;
+    const float dN = Dist(pos, nearest->pos);
+    if (dN > (fighting ? kNearAssignRange : kBalanceNearCm)) return 0xFF;   // far and idle: not anyone's yet
+    const Cand* owner = CandOf(cur);
+    if (Dist(pos, owner->pos) > dN + kBalanceBandCm) return 0xFF;   // rule 3 handles a far owner
+    const Cand* best = nullptr;
+    for (const Cand& c : s.cands) {
+        if (!c.alive || c.slot >= net::kMaxPlayers || c.slot == cur) continue;
+        if (c.slot == e.excludeSlot && now < e.excludeUntil) continue;
+        if (now - g_settledSince[c.slot] < kBalanceSettleSec) continue;   // just arrived: no copies yet
+        const float d = Dist(pos, c.pos);
+        if (d > kNearAssignRange || d > dN + kBalanceBandCm) continue;
+        if (!best || load[c.slot] < load[best->slot] ||
+            (load[c.slot] == load[best->slot] && d < Dist(pos, best->pos)))
+            best = &c;
+    }
+    if (!best || load[cur] - load[best->slot] < kBalanceMinGap) return 0xFF;
+    return best->slot;
+}
+
 void HostEvaluateOwners(double now) {
     auto& s = S();
     std::vector<OwnerChange> changes;
@@ -1364,6 +1476,19 @@ void HostEvaluateOwners(double now) {
     }
     for (const OwnerChange& c : changes) HostSetOwner(c.id, c.slot, c.reason, c.align);
     changes.clear();
+
+    // Balance input: ordinary enemies on each player (run by their machine and fighting them or within 15 m), kept up to date
+    // as this pass moves enemies so one pass does not hand a whole group to the same player.
+    int load[net::kMaxPlayers] = {0, 0, 0, 0};
+    for (auto& [id, e] : s.entries) {
+        SDK::AEnemyBase_C* en = Valid(e.enemy) ? e.enemy : nullptr;
+        if (!en || en->bDead || IsBossLike(e, en) || e.hostRun) continue;
+        const uint8_t o = OwnerOf(id).slot;
+        const Cand* oc = CandOf(o);
+        if (o < net::kMaxPlayers && oc && oc->alive &&
+            (Dist(en->K2_GetActorLocation(), oc->pos) <= kBalanceNearCm || Engaged(e, en, o, now)))
+            ++load[o];
+    }
 
     for (auto& [id, e] : s.entries) {
         SDK::AEnemyBase_C* en = Valid(e.enemy) ? e.enemy : nullptr;
@@ -1408,6 +1533,11 @@ void HostEvaluateOwners(double now) {
             bool hostThere = false;
             for (const Cand& k : s.cands)
                 if (k.slot == 0 && k.alive && Dist(pos, k.pos) <= kBossLockRange) hostThere = true;
+            // Lane B3: the host's own entry drops out of the list for a moment while its player is moved (a
+            // teleport, `kd egoto`). Without a grace period a client's hit took the boss in that gap and the host took
+            // it back a moment later, eight times in one fight (Cocker), until the host's copy stood frozen.
+            if (hostThere) e.hostThereAt = now;
+            else if (special && now - e.hostThereAt < kHostThereGraceSec) hostThere = true;
             e.hostRun = special && hostThere;
             if (e.hostRun) {
                 e.bossLockSlot = 0xFF;
@@ -1444,7 +1574,16 @@ void HostEvaluateOwners(double now) {
             e.bossLockSlot = cur;
             QD_INFO(kTag, "{:016X} ({}): boss lock -> P{}", id, ue::Name(en), cur + 1);
         }
-        if (boss && e.bossLockSlot != 0xFF) {
+        if (boss && e.bossLockSlot != 0xFF && e.lastHitSlot < net::kMaxPlayers && e.lastHitSlot != cur &&
+            now - e.lastHitAt < kHitAggroSec && CandAlive(e.lastHitSlot) && now - rec.changedAt >= kHitSwitchMinSec &&
+            (cur >= net::kMaxPlayers || now - e.hitAt[cur] >= kBossLockIdleSec)) {
+            // the lock holder stopped fighting it (no hit of their own for a while) and another player is hitting it:
+            // the boss turns to them (Cocker: the client woke it and stood back, the host hit it and was ignored)
+            QD_INFO(kTag, "{:016X} ({}): boss lock P{} -> P{} (the holder stopped fighting)", id, ue::Name(en), cur + 1,
+                    e.lastHitSlot + 1);
+            e.bossLockSlot = 0xFF;
+            changes.push_back({id, e.lastHitSlot, "命中", true});
+        } else if (boss && e.bossLockSlot != 0xFF) {
             // locked: hits and proximity never move it
         } else if (e.lastHitSlot < net::kMaxPlayers && now - e.lastHitAt < kHitAggroSec && CandAlive(e.lastHitSlot)) {
             // 1. aggro: the last hitter, unless the current owner is fighting it (1.0.5: engaged, within 25 m and
@@ -1456,6 +1595,12 @@ void HostEvaluateOwners(double now) {
                         if (k.slot == cur && k.alive && Dist(pos, k.pos) <= kOwnerFightRange) ownerFights = true;
                 if (!ownerFights) changes.push_back({id, e.lastHitSlot, "命中", true});
             }
+        } else if (const uint8_t to = boss ? 0xFF : BalancePick(pos, e, cur, load, now);
+                   to != 0xFF && now - rec.changedAt >= kHitSwitchMinSec) {
+            // 2a. balance (see kBalanceNearCm): near or fighting, and its player is not fighting back
+            --load[cur];
+            ++load[to];
+            changes.push_back({id, to, "分担", true});
         } else if (CandAlive(cur) && Engaged(e, en, cur, now)) {
             // 2. chasing / attacking its owner: keep
         } else if (now - rec.changedAt >= kOwnerSwitchSec) {
@@ -1639,16 +1784,19 @@ void SimTick(double now, float dt) {
 
 void BroadcastHpScale(int count) {
     auto& s = S();
-    const auto& h = config::Get().hpScale;
+    const auto sc = config::CurrentScaling();
+    const auto& h = sc.hp;
     const float extra = static_cast<float>(std::max(0, count - 1));
     net::MsgHpScale m;
     m.normal = 1.0f + h.normal * extra;
     m.elite = 1.0f + h.elite * extra;
     m.boss = 1.0f + h.boss * extra;
+    m.damage = 1.0f + sc.damage * extra;
     m.playerCount = static_cast<uint8_t>(std::clamp(count, 1, net::kMaxPlayers));
     s.hpScale = m;
     coop::Broadcast(net::Channel::Reliable, net::Encode(m));
-    QD_INFO(kTag, "HpScale -> {} players: normal x{:.2f}, elite x{:.2f}, boss x{:.2f}", count, m.normal, m.elite, m.boss);
+    QD_INFO(kTag, "HpScale -> {} players ({}): normal x{:.2f}, elite x{:.2f}, boss x{:.2f}, damage x{:.2f}", count,
+            config::Get().difficulty, m.normal, m.elite, m.boss, m.damage);
 }
 
 uint32_t NextSeed() {
@@ -1713,6 +1861,21 @@ bool OnStartAttackPre(hooks::CallInfo& ci) {
     return false;
 }
 
+// Bridge Lord: one spawner can hold two enemies of one class - a dormant decoy and the one its Activate
+// spawns. The machines need not agree which of the two carries the spawner's id, so a remote Woke for that id can
+// name the decoy here. While this copy is still dormant and a same-class enemy of the same spawner has already
+// risen here, the fight runs on that one: the decoy stays asleep.
+bool RisenTwinHere(const SDK::AEnemyBase_C* en) {
+    if (!en || !en->InTrapMode || !Valid(en->OwningSpawner)) return false;
+    for (const auto& [id, o] : S().entries) {
+        const SDK::AEnemyBase_C* t = Valid(o.enemy) ? o.enemy : nullptr;
+        if (t && t != en && !t->bDead && t->Class == en->Class && t->OwningSpawner == en->OwningSpawner &&
+            o.wokenFor == t)
+            return true;
+    }
+    return false;
+}
+
 // Wakes this machine's copy (follower side, or the owner when another player's copy rose first). Once per instance.
 void WakeLocal(Entry& e, SDK::AEnemyBase_C* en, bool damaged, const char* why) {
     if (!en || en->bDead || e.wokenFor == en) return;
@@ -1743,6 +1906,68 @@ void WakeLocal(Entry& e, SDK::AEnemyBase_C* en, bool damaged, const char* why) {
     s.wakingLocal = false;
     if (!e.controlled && en->bIsAIDisabled) en->bIsAIDisabled = false;
     QD_INFO(kTag, "{:016X} ({}) woken: {}", e.id, ue::Name(en), why);
+}
+
+// Lane B3: a remote Woke is applied a moment later, not at once. When the other machine started the encounter, its
+// start (StartFight, BeginFight) is replayed here too and raises the boss by the Blueprint's own path. Waking it a
+// second time in the same frame (ActivateEnemyAI + ActivateTrap) broke that rise: the Royal Duo's Wheeler kept the
+// collision-off, flying state of its bed, never moved and later fell through the floor. So while an encounter start
+// ran here recently the wake waits for the Blueprint's rise and is only forced when that does not come.
+constexpr double kRemoteWakeDelaySec = 0.5;    // a Woke and its encounter start arrive together; let both land
+constexpr double kEncounterRiseSec   = 5.0;    // how long the Blueprint's own rise is waited for
+struct PendingWake {
+    uint64_t id = 0;
+    const SDK::UObject* enemy = nullptr;
+    bool damaged = false;
+    double due = 0, giveUp = 0;
+};
+std::vector<PendingWake> g_pendingWakes;
+
+void QueueRemoteWake(Entry& e, SDK::AEnemyBase_C* en, bool damaged) {
+    for (PendingWake& w : g_pendingWakes)
+        if (w.id == e.id && w.enemy == en) return;
+    if (g_pendingWakes.size() >= 64) {   // never expected; wake at once rather than drop it
+        WakeLocal(e, en, damaged, "remote Woke");
+        return;
+    }
+    const double now = Now();
+    g_pendingWakes.push_back({e.id, en, damaged, now + kRemoteWakeDelaySec, now + kEncounterRiseSec});
+}
+
+void PendingWakeTick(double now) {
+    auto& s = S();
+    for (size_t i = 0; i < g_pendingWakes.size();) {
+        PendingWake& w = g_pendingWakes[i];
+        bool done = true;
+        auto it = s.entries.find(w.id);
+        if (it != s.entries.end() && it->second.enemy == w.enemy && Valid(it->second.enemy) &&
+            !it->second.enemy->bDead && it->second.wokenFor != w.enemy) {
+            Entry& e = it->second;
+            SDK::AEnemyBase_C* en = e.enemy;
+            const bool encounter = BossSyncSinceEncounterReplay() < kEncounterRiseSec;
+            const bool risen = !en->InTrapMode && (e.controlled || !en->bIsAIDisabled);
+            if (now < w.due) {
+                done = false;
+            } else if (RisenTwinHere(en)) {
+                QD_INFO(kTag, "{:016X} ({}): remote Woke not applied, a twin from its spawner has already risen here",
+                        e.id, ue::Name(en));
+            } else if (encounter && risen) {
+                e.wokenFor = en;   // the replayed encounter start raised it here
+                QD_INFO(kTag, "{:016X} ({}): remote Woke not applied, the encounter start raised it here", e.id,
+                        ue::Name(en));
+            } else if (encounter && now < w.giveUp) {
+                done = false;      // its rise may still be on the way
+            } else {
+                WakeLocal(e, en, w.damaged, encounter ? "remote Woke (encounter start did not raise it)" : "remote Woke");
+            }
+        }
+        if (done) {
+            g_pendingWakes[i] = g_pendingWakes.back();
+            g_pendingWakes.pop_back();
+        } else {
+            ++i;
+        }
+    }
 }
 
 // Any machine: its copy of an enemy left trap mode. Our own WakeLocal is not echoed.
@@ -1816,7 +2041,29 @@ void RiseWatchTick(double now) {
 // (by then the AI flag is already on, which is why 1.0.5 missed the Whaleking's rise).
 std::vector<TrapCall> g_aiCalls;
 
+// Issue 2 (the Whaleking kept falling from the sky on a client): the game's ActivateEnemyAI only does anything while
+// the enemy's AI is off, and then starts it the dormant way (ActivateTrap -> the boss's intro). A copy we only follow
+// keeps its AI off on purpose (its owner runs it), so every arena trigger it passed (the Whaleking's spawner calls
+// ActivateEnemyAI whenever a player walks into its cylinder) restarted the intro mid fight here. Once this copy has
+// risen, the game's own call is skipped while we follow it; our own wake and the hand-over (wakingLocal) still run.
+bool SkipFollowedReactivate(SDK::AEnemyBase_C* en) {
+    auto& s = S();
+    if (s.wakingLocal || !s.active || !en || en->bDead) return false;
+    auto bi = s.byEnemy.find(en);
+    if (bi == s.byEnemy.end()) return false;
+    auto ei = s.entries.find(bi->second);
+    if (ei == s.entries.end()) return false;
+    const Entry& e = ei->second;
+    if (EnemyOwnedHere(e.id) || e.wokenFor != en) return false;
+    static std::unordered_map<const void*, int> logged;
+    if (++logged[en] <= 3)
+        QD_INFO(kTag, "{:016X} ({}): the game asked to start its AI again; it has risen and runs on P{}, skipped", e.id,
+                ue::Name(en), OwnerOf(e.id).slot + 1);
+    return true;
+}
+
 bool OnActivateAiPre(hooks::CallInfo& ci) {
+    if (ci.object && SkipFollowedReactivate(static_cast<SDK::AEnemyBase_C*>(ci.object))) return true;
     if (ci.object && g_aiCalls.size() < 64) {
         auto* en = static_cast<SDK::AEnemyBase_C*>(ci.object);
         g_aiCalls.push_back({ci.object, en->InTrapMode, en->bIsAIDisabled});
@@ -1856,6 +2103,39 @@ void OnActivateAiPost(hooks::CallInfo& ci) {
 // the boss's range the reset is not run.
 const SDK::UObject* g_trapModeSkipped = nullptr;
 
+void FadeThreat(Entry& e, double now);
+
+// Lane B: a remote player missing from the candidate list right now (no pose while a teleport moves them,
+// state a moment old) is still in this boss's fight when they hit it recently or their state is fresh, alive and in our
+// area. A listed player is judged by their position. Returns their slot, or 0xFF.
+uint8_t UnlistedFighter(Entry& e) {
+    auto& s = S();
+    FadeThreat(e, Now());
+    for (uint8_t slot = 0; slot < net::kMaxPlayers; ++slot) {
+        if (slot == s.localSlot) continue;
+        bool listed = false;
+        for (const Cand& c : s.cands) listed = listed || c.slot == slot;
+        if (listed) continue;
+        bool dead = false, sameArea = false;
+        const bool fresh = RemotePlayerInfo(slot, dead, sameArea);
+        if (e.threat[slot] >= 1.0f || (fresh && !dead && sameArea)) return slot;
+    }
+    return 0xFF;
+}
+
+// Difficulty: damage the local player takes from anything but another player is scaled (enemies, their projectiles
+// and hazards). Only the victim's machine scales it, so a hit is never scaled twice.
+bool OnLocalDamagePre(hooks::CallInfo& ci) {
+    if (!S().active || !ci.params || ci.object != ue::LocalCharacter()) return false;
+    auto* p = static_cast<SDK::Params::FS_PlayerChar_C_TryApplyDamage*>(ci.params);
+    static SDK::UClass* playerCls = nullptr;
+    if (!ue::IsValid(playerCls)) playerCls = ue::FindClass(kPlayerClass);
+    if (p->Applier && playerCls && p->Applier->IsA(playerCls)) return false;
+    const float m = DamageMult();
+    if (m != 1.0f && std::isfinite(p->DamageToApply.DamageAmount)) p->DamageToApply.DamageAmount *= m;
+    return false;
+}
+
 bool OnEnterTrapModePre(hooks::CallInfo& ci) {
     auto& s = S();
     g_trapModeSkipped = nullptr;
@@ -1876,6 +2156,9 @@ bool OnEnterTrapModePre(hooks::CallInfo& ci) {
                 keep = true;
                 who = c.slot;
             }
+        // the client was dropped from the list for a moment (its pose is missing while it teleports): the host's
+        // copy went dormant alone and the client's copy, which only follows wakes, stayed up
+        if (!keep && (who = UnlistedFighter(e)) != 0xFF) keep = true;
     } else if (e.controlled && !e.snaps.empty() && Now() - e.seenAt < kOwnerSilentSec) {
         keep = (e.snaps.back().s.flags & (1 | 32)) == 32;   // its owner's copy is up and alive
         who = OwnerOf(bi->second).slot;
@@ -1977,7 +2260,11 @@ bool OnCustomAttackPre(hooks::CallInfo& ci, int index) {
     Entry& e = ei->second;
     e.customAttacks = true;
     if (!IsMine(bi->second) || !e.relevant) return false;
-    SendEvent(e.id, net::EnemyEventType::CustomAttack, PackAttack(index, e));
+    // its Blueprint picks a swing at random (the Grave Guardian's DoNormalAttack picks one of three montages): seed
+    // the game's rand() here and on every follower, so the replayed swing is the owner's
+    const uint32_t seed = NextSeed();
+    ue::SeedGameRand(seed);
+    SendEvent(e.id, net::EnemyEventType::CustomAttack, PackAttack(index, e), seed);
     return false;
 }
 
@@ -1990,6 +2277,9 @@ void OnEnemyInteractPost(hooks::CallInfo& ci) {
     auto ei = s.entries.find(bi->second);
     if (ei == s.entries.end()) return;
     Entry& e = ei->second;
+    // the Interact of a defeated boss is the talk that hands out its reward (Grave Guardian, Necronomicon, Whaleking,
+    // Bridge Lord ...): every player does that on their own copy, it does not start anything
+    if (auto* en = static_cast<SDK::AEnemyBase_C*>(ci.object); en->bDead) return;
     const double now = Now();
     if (now - e.interactSentAt < kInteractNoticeSec) return;
     e.interactSentAt = now;
@@ -2320,6 +2610,13 @@ bool OnTryApplyDamagePre(hooks::CallInfo& ci) {
     HookScope scope;   // SendDamageRequest -> GetRawString is not ProcessEvent, but LocalCharacter() may be
     ShieldFrame f;
     f.enemy = ci.object;
+    // Lane B: our copy of a followed boss runs a call its owner sent (the Whaleking's horn break hurts the whale).
+    // The owner's copy took that damage already; forwarding ours would count it twice.
+    if (s.active && ci.object && BossSyncReplaying())
+        if (auto bi = s.byEnemy.find(ci.object); bi != s.byEnemy.end() && !IsMine(bi->second)) {
+            s.shield.push_back(f);
+            return true;
+        }
     if (s.active && !s.applyingRemote && ci.object && ci.params && !IsShielded(ci.object)) {
         if (auto bi = s.byEnemy.find(ci.object); bi != s.byEnemy.end()) {
             auto ei = s.entries.find(bi->second);
@@ -2365,15 +2662,98 @@ void OnTryApplyDamagePost(hooks::CallInfo& ci) {
 
 // ------------------------------------------------------------------ spawners
 
+// Lane B: a boss fight another living player is still in. The spawner's boss is alive and a remote player stands
+// within kBossLockRange of it (or of the spawner, before the boss has moved). Every reset path of a boss spawner
+// runs on one machine for that machine's own player only: the host resting, teleporting or dying (PlayerTeleported ->
+// PlayerTeleportedOutOfBossArena), or its heartbeat finding the host far away (Reset). Each of those destroyed the
+// boss and spawned it again at full health while the other player was fighting it.
+bool OtherPlayerInBossFight(const SDK::UObject* spawner, const char** why = nullptr) {
+    auto& s = S();
+    auto no = [&](const char* w) { if (why) *why = w; return false; };
+    if (!s.active || !spawner) return no("no session");
+    auto si = s.spawnerIds.find(spawner);
+    if (si == s.spawnerIds.end()) return no("spawner not known");
+    auto ei = s.entries.find(si->second);
+    if (ei == s.entries.end()) return no("no entry");
+    Entry& e = ei->second;
+    SDK::AEnemyBase_C* en = Valid(e.enemy) ? e.enemy : nullptr;
+    // just after a reset the spawner holds a new boss before our entry is attached to it: ask the spawner
+    if (!en) {
+        SDK::AEnemyBase_C* m = static_cast<const SDK::AEnemySpawner_C*>(spawner)->CurrentManagedEnemy;
+        if (Valid(m)) en = m;
+    }
+    if (!en) return no("no boss");
+    if (en->bDead) return no("boss dead");
+    if (!IsBossLike(e, en)) return no("not a boss");
+    const SDK::FVector at = en->K2_GetActorLocation();
+    const SDK::FVector home = static_cast<const SDK::AActor*>(spawner)->K2_GetActorLocation();
+    for (const Cand& c : s.cands)
+        if (c.alive && c.slot != s.localSlot && (Dist(at, c.pos) <= kBossLockRange || Dist(home, c.pos) <= kBossLockRange))
+            return true;
+    // Lane B5: a remote player missing from the list right now is still in the fight (see UnlistedFighter). A fresh
+    // position far away still allows the reset.
+    if (UnlistedFighter(e) != 0xFF) return true;
+    return no("no other player near");
+}
+
+void LogBossResetKept(const SDK::UObject* spawner, const char* what) {
+    static double lastAt = 0;
+    const double now = Now();
+    if (now - lastAt < 5.0) return;
+    lastAt = now;
+    QD_INFO(kTag, "{} on {} not run: another player is still fighting its boss", what, ue::Name(spawner));
+}
+
+// The King of Stone (Whaleking_SZ) heals to full and gives up the fight when "the player" leaves its arena, and only
+// the local player's overlap counts. On its owner: not while another living player is near it. On a follower: never
+// (its copy follows the owner's).
+bool OnBossLeftArenaPre(hooks::CallInfo& ci) {
+    auto& s = S();
+    if (!s.active || !ci.object) return false;
+    auto bi = s.byEnemy.find(ci.object);
+    // a client's copy can get it while it spawns, before we know it: it opens the heal gate, and that copy then sits
+    // at full health whatever the owner sends. The host runs the boss, so only the host's copy may take it then.
+    if (bi == s.byEnemy.end()) return !s.isHost;
+    if (!IsMine(bi->second)) return true;
+    auto* en = static_cast<SDK::AEnemyBase_C*>(ci.object);
+    const SDK::FVector at = en->K2_GetActorLocation();
+    for (const Cand& c : s.cands)
+        if (c.alive && c.slot != s.localSlot && Dist(at, c.pos) <= kBossLockRange) {
+            LogBossResetKept(ci.object, "PlayerLeftArena");
+            return true;
+        }
+    return false;
+}
+
+// Any machine: the local player teleported (rest, death, teleporter, fast travel). The spawner then resets a boss
+// whose fight it thinks this player has left.
+bool OnSpawnerTeleportedPre(hooks::CallInfo& ci) {
+    const char* why = "";
+    if (!OtherPlayerInBossFight(ci.object, &why)) {
+        if (S().active && S().spawnerIds.contains(ci.object))
+            QD_INFO(kTag, "PlayerTeleported on {} runs: {}", ue::Name(ci.object), why);
+        return false;
+    }
+    LogBossResetKept(ci.object, "PlayerTeleported");
+    return true;
+}
+
 // Client: the host decides when spawners (re)spawn. Host: never blocks; a rest / reset on the
-// host takes back the enemies of that spawner (handled in Tick, see HostTakeBackResets).
+// host takes back the enemies of that spawner (handled in Tick, see HostTakeBackResets), except a boss spawner whose
+// fight another player is still in (Lane B).
 bool OnSpawnerPre(hooks::CallInfo& ci) {
     auto& s = S();
     if (!s.active || !ci.object) return false;
     if (s.isHost) {
         if (ci.function && s.hostSpawnerResets.size() < 1024) {
             const std::string fn = ue::Name(ci.function);
-            if (fn == "PlayerRested" || fn == "Reset") s.hostSpawnerResets.push_back(ci.object);
+            if (fn == "PlayerRested" || fn == "Reset") {
+                if (OtherPlayerInBossFight(ci.object)) {
+                    LogBossResetKept(ci.object, fn.c_str());
+                    return true;
+                }
+                s.hostSpawnerResets.push_back(ci.object);
+            }
         }
         return false;
     }
@@ -2417,6 +2797,9 @@ void ForceRespawn(Entry& e) {
     auto& s = S();
     if (!Valid(e.spawner)) return;
     const double now = Now();
+    // Lane B3: a copy lying "dead" in a suspended death is still there (Josami Des knights in blood-pool mode revive;
+    // bosses kneel until their reward talk). A respawn put a second copy next to it.
+    if (Valid(e.enemy) && e.enemy->DeathIsSuspended) return;
     // 1.0.5: the spawner may already have a living enemy that this entry does not point at. Respawning then put a
     // second enemy on the same spot (one of them a copy nobody syncs). Use the one that is there.
     if (SDK::AEnemyBase_C* have = LivingEnemyOf(e.spawner)) {
@@ -2659,10 +3042,65 @@ bool KeepsLocalPlayer(SDK::UFunction* fn) {
 void OnNativeGetPlayer(SDK::UObject* caller, SDK::UFunction* callerFn, void* result) {
     auto& s = S();
     if (s.remoteTargets <= 0 || !s.shield.empty() || s.applyingRemote) return;   // not inside a damage call
-    SDK::ACharacter* proxy = RemoteTargetOf(caller);
+    // Lane B4: the script may belong to something the boss owns rather than the boss itself (Sipeha's laser-sweep
+    // action, an anim instance): use the enemy it belongs to
+    SDK::UObject* who = caller;
+    for (int depth = 0; who && depth < 4 && !s.byEnemy.contains(who); ++depth) who = who->Outer;
+    SDK::ACharacter* proxy = RemoteTargetOf(who ? who : caller);
     if (!proxy || KeepsLocalPlayer(callerFn)) return;
     SDK::AActor** out = static_cast<SDK::AActor**>(result);
     if (*out && *out == static_cast<SDK::AActor*>(ue::LocalCharacter())) *out = proxy;   // player index 0 only
+}
+
+// Lane B: many boss Blueprints never ask GetTargetPlayer; they read their TargetPlayer variable (always the local
+// player) and take its location or their distance to it: K2_GetActorLocation (facing dot, look-at, projectile aim),
+// GetHorizontalDistanceTo / GetDistanceTo (attack range). While such a boss fights a remote player, its range and
+// facing checks then measured to the local player standing elsewhere, so it chased the remote player and never
+// attacked. These answer with the stand-in instead, only inside that boss's own scripts.
+SDK::ACharacter* ProxyForScript(SDK::UObject* caller, SDK::UFunction* callerFn) {
+    auto& s = S();
+    if (s.remoteTargets <= 0 || !s.shield.empty() || s.applyingRemote || !caller) return nullptr;
+    SDK::UObject* who = caller;
+    for (int depth = 0; who && depth < 4 && !s.byEnemy.contains(who); ++depth) who = who->Outer;
+    if (!who) return nullptr;
+    SDK::ACharacter* proxy = RemoteTargetOf(who);
+    if (!proxy || KeepsLocalPlayer(callerFn)) return nullptr;
+    return proxy;
+}
+
+void OnNativeGetActorLocation(SDK::UObject* caller, SDK::UFunction* callerFn, void* result) {
+    auto& s = S();
+    if (s.remoteTargets <= 0) return;   // the common case, kept cheap: this runs for every script location read
+    SDK::UObject* ctx = hooks::NativeContext();
+    if (!ctx || ctx != static_cast<SDK::UObject*>(ue::LocalCharacter())) return;
+    SDK::ACharacter* proxy = ProxyForScript(caller, callerFn);
+    if (!proxy) return;
+    SDK::FVector p = proxy->K2_GetActorLocation();
+    *static_cast<SDK::FVector*>(result) = p;
+}
+
+// Distance between the boss and "the other actor". The other actor's argument is gone once the call returned, so
+// it counts as the local player when the result equals the boss-to-local-player distance.
+template <bool kHorizontal>
+void OnNativeDistanceTo(SDK::UObject* caller, SDK::UFunction* callerFn, void* result) {
+    auto& s = S();
+    if (s.remoteTargets <= 0) return;
+    SDK::UObject* ctx = hooks::NativeContext();
+    auto* local = static_cast<SDK::AActor*>(ue::LocalCharacter());
+    if (!ctx || !Valid(local) || !static_cast<SDK::UObject*>(ctx)->IsA(SDK::AActor::StaticClass())) return;
+    SDK::ACharacter* proxy = ProxyForScript(caller, callerFn);
+    if (!proxy) return;
+    auto* from = static_cast<SDK::AActor*>(ctx);
+    if (from == local) from = static_cast<SDK::AActor*>(caller);   // the player's distance to the boss
+    if (!Valid(from) || !static_cast<SDK::UObject*>(from)->IsA(SDK::AActor::StaticClass())) return;
+    auto measure = [](const SDK::FVector& a, const SDK::FVector& b) {
+        const float dx = a.X - b.X, dy = a.Y - b.Y, dz = kHorizontal ? 0.0f : a.Z - b.Z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    const SDK::FVector f = from->K2_GetActorLocation();
+    float& out = *static_cast<float*>(result);
+    if (std::fabs(out - measure(f, local->K2_GetActorLocation())) > 1.0f) return;   // measured to something else
+    out = measure(f, proxy->K2_GetActorLocation());
 }
 
 // The game asks an enemy for its target player. For a boss this machine runs, answer with the chosen player's
@@ -2678,6 +3116,60 @@ void OnGetTargetPlayerPost(hooks::CallInfo& ci) {
     if (ei == s.entries.end()) return;
     (void)ei;
     if (SDK::ACharacter* proxy = RemoteTargetOf(ci.object)) *static_cast<SDK::AActor**>(ci.result) = proxy;
+}
+
+// The boss walked (AI MoveTo) to the local player while its range and facing checks measured to the stand-in: with
+// the client fighting and the host's player elsewhere on the navmesh, it left the client, never attacked, and ended
+// pinned at the arena edge nearest the host's player.
+struct ChaseSwap {
+    SDK::AEnemyBase_C* enemy = nullptr;
+    SDK::AFS_PlayerChar_C* saved = nullptr;
+};
+ChaseSwap g_chaseSwap;   // game thread only; GetChaseTarget calls nothing, so calls never nest
+
+bool OnGetChaseTargetPre(hooks::CallInfo& ci) {
+    g_chaseSwap = {};
+    SDK::ACharacter* proxy = ci.object ? RemoteTargetOf(ci.object) : nullptr;   // owner side: boss fighting a remote player
+    if (!proxy) return false;
+    auto* en = static_cast<SDK::AEnemyBase_C*>(ci.object);
+    g_chaseSwap = {en, en->TargetPlayer};
+    en->TargetPlayer = reinterpret_cast<SDK::AFS_PlayerChar_C*>(proxy);   // read once, as a plain actor
+    return false;
+}
+
+void OnGetChaseTargetPost(hooks::CallInfo& ci) {
+    if (g_chaseSwap.enemy && g_chaseSwap.enemy == ci.object) g_chaseSwap.enemy->TargetPlayer = g_chaseSwap.saved;
+    g_chaseSwap = {};
+}
+
+// The boss's sight flags come from a native component that traces to the local player. With the host's player far
+// off (or behind a wall) while the boss fights the client, it "lost sight of the player" and CheckLOSFlagsForAttack
+// held every attack: the Grave Guardian swung at the client for a few seconds and then only stood there, so whether
+// the client got hit depended on where the host stood. While it fights a remote player it sees that player.
+void OnUpdateCanSeePlayerPost(hooks::CallInfo& ci) {
+    SDK::ACharacter* proxy = ci.object ? RemoteTargetOf(ci.object) : nullptr;
+    if (!proxy) return;
+    auto bi = S().byEnemy.find(ci.object);
+    if (bi == S().byEnemy.end() || !IsMine(bi->second)) return;   // the owner's copy decides its attacks
+    auto* en = static_cast<SDK::AEnemyBase_C*>(ci.object);
+    const SDK::FVector a = en->K2_GetActorLocation(), b = proxy->K2_GetActorLocation();
+    en->HasPlayerlos = true;
+    en->bPlayerIsSeen = true;
+    en->SeenPlayerRange = std::sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y) + (a.Z - b.Z) * (a.Z - b.Z));
+}
+
+// FB_BPHelpers::ActorQuickLoc(TargetPlayer): the game's own location shortcut, used where boss Blueprints aim or turn
+// an attack (Grave Guardian, dragons, robots, fishers). Like K2_GetActorLocation above; the argument is gone once
+// the call returned, so the local player is recognised by its location.
+void OnNativeActorQuickLoc(SDK::UObject* caller, SDK::UFunction* callerFn, void* result) {
+    auto& s = S();
+    if (s.remoteTargets <= 0 || !result) return;
+    auto* local = static_cast<SDK::AActor*>(ue::LocalCharacter());
+    if (!Valid(local)) return;
+    SDK::FVector& out = *static_cast<SDK::FVector*>(result);
+    const SDK::FVector l = local->K2_GetActorLocation();
+    if (std::fabs(out.X - l.X) > 1.0f || std::fabs(out.Y - l.Y) > 1.0f || std::fabs(out.Z - l.Z) > 1.0f) return;
+    if (SDK::ACharacter* proxy = ProxyForScript(caller, callerFn)) out = proxy->K2_GetActorLocation();
 }
 
 bool IsWhaleking(SDK::AEnemyBase_C* en) {
@@ -2820,7 +3312,12 @@ void ApplyEvent(const net::MsgEnemyEvent& ev) {
             }
             break;
         case net::EnemyEventType::Woke:
-            WakeLocal(e, en, ev.arg != 0, "remote Woke");
+            if (RisenTwinHere(en)) {
+                QD_INFO(kTag, "{:016X} ({}): remote Woke not applied, a twin from its spawner has already risen here",
+                        e.id, ue::Name(en));
+                break;
+            }
+            if (en && !en->bDead && e.wokenFor != en) QueueRemoteWake(e, en, ev.arg != 0);
             break;
         case net::EnemyEventType::Interacted: {
             if (s.isHost && ev.ownerSlot < net::kMaxPlayers) {
@@ -2842,6 +3339,7 @@ void ApplyEvent(const net::MsgEnemyEvent& ev) {
                 TakeControl(e, en);
                 e.customAttacks = true;
                 alignas(16) uint8_t parms[64] = {};   // DoNormalAttack / DoBigAttack take no parameters
+                if (ev.seed) ue::SeedGameRand(ev.seed);
                 s.replayingCustom = true;
                 Call(en, kCustomAttacks[ca].name, parms);
                 s.replayingCustom = false;
@@ -2959,8 +3457,8 @@ void OnHpScale(uint8_t, const uint8_t* data, size_t size) {
     if (!net::Decode(data, size, m)) return;
     s.hpScale = m;
     s.rescalePending = true;   // we may simulate enemies too -> same multipliers as the host (next Tick)
-    QD_INFO(kTag, "host HP scale: {} players, normal x{:.2f}, elite x{:.2f}, boss x{:.2f}", m.playerCount, m.normal,
-            m.elite, m.boss);
+    QD_INFO(kTag, "host HP scale: {} players, normal x{:.2f}, elite x{:.2f}, boss x{:.2f}, damage x{:.2f}", m.playerCount,
+            m.normal, m.elite, m.boss, m.damage);
 }
 
 void OnPlayerState(uint8_t, const uint8_t* data, size_t size) {
@@ -3018,6 +3516,29 @@ void Interpolate(const std::deque<Snap>& b, double t, net::Vec3f& pos, float& ya
     yaw = b.front().s.yaw;
 }
 
+// Lane B2: the King of Stone's tick heals it to full every frame while its PlayerIsInArena is false, and only
+// PlayerEnteredArena sets it. A copy spawned after the local player walked in never gets that call, so a followed
+// copy (whose health follows the owner's) keeps the flag set. Offset per class, -1 = the class has no such flag.
+void KeepInArenaFlag(SDK::AEnemyBase_C* en) {
+    static std::unordered_map<const void*, std::pair<int32_t, uint8_t>> cache;
+    if (!en->Class) return;
+    auto it = cache.find(en->Class);
+    if (it == cache.end()) {
+        std::pair<int32_t, uint8_t> at{-1, 0};
+        for (SDK::UStruct* st = en->Class; st && at.first < 0; st = st->SuperStruct)
+            for (SDK::FField* f = st->ChildProperties; f; f = f->Next) {
+                if (!f->ClassPrivate || ue::ToString(f->Name) != "PlayerIsInArena" ||
+                    ue::ToString(f->ClassPrivate->Name) != "BoolProperty")
+                    continue;
+                auto* b = static_cast<SDK::FBoolProperty*>(f);
+                if (b->ByteMask) at = {static_cast<SDK::FProperty*>(f)->Offset + b->ByteOffset, b->ByteMask};
+                break;
+            }
+        it = cache.emplace(en->Class, at).first;
+    }
+    if (it->second.first >= 0) reinterpret_cast<uint8_t*>(en)[it->second.first] |= it->second.second;
+}
+
 void DriveEnemy(Entry& e, SDK::AEnemyBase_C* en, uint8_t owner, double now) {
     auto& s = S();
     net::Vec3f pos{}, vel{};
@@ -3034,6 +3555,7 @@ void DriveEnemy(Entry& e, SDK::AEnemyBase_C* en, uint8_t owner, double now) {
     SDK::FHitResult hit{};
     en->K2_SetActorLocationAndRotation(ToF(pos), SDK::FRotator(0.0f, yaw, 0.0f), false, &hit, true);
     if (SDK::UCharacterMovementComponent* cm = en->CharacterMovement; Valid(cm)) cm->Velocity = ToF(vel);   // anim BP speed
+    if (IsWhaleking(en)) KeepInArenaFlag(en);
     const net::EnemyState& last = e.snaps.back().s;
     if (!s.isHost && owner == 0) ClientMatchMaxHp(e, en, last.maxHp, now);
     if (!IsShielded(en)) {
@@ -3423,6 +3945,7 @@ void Tick(float dt) {
             FollowerTick(now);
             UpdateTargetProxies();
             RiseWatchTick(now);
+            PendingWakeTick(now);
         } else {
             s.simulated = s.followed = s.controlledCount = 0;
         }
@@ -3478,6 +4001,35 @@ uint16_t LocalAreaId() {
         s.areaId = w ? static_cast<uint16_t>(ue::Fnv1a64(ue::Name(w)) & 0xFFFF) : 0;
     }
     return s.areaId;
+}
+
+uint64_t EnemyIdOfActor(const SDK::AActor* actor) {
+    auto& s = S();
+    if (auto it = s.byEnemy.find(actor); it != s.byEnemy.end()) return it->second;
+    if (auto it = s.spawnerIds.find(actor); it != s.spawnerIds.end()) return it->second;   // loot dropped by a spawner
+    return 0;
+}
+SDK::AActor* EnemyActorOfId(uint64_t id) {
+    auto& s = S();
+    auto it = s.entries.find(id);
+    if (it == s.entries.end() || !Valid(it->second.enemy)) return nullptr;
+    return it->second.enemy;
+}
+bool EnemyOwnedHere(uint64_t id) { return IsMine(id); }
+uint64_t EnemyIdForNewActor(const SDK::AActor* actor) { return actor ? ue::Fnv1a64(ue::PathName(actor)) : 0; }
+void EnemySyncAlias(const SDK::AActor* actor, uint64_t id) {
+    auto& s = S();
+    if (!actor || !id) return;
+    if (s.aliases.size() > 512)
+        for (auto it = s.aliases.begin(); it != s.aliases.end();)
+            it = Valid(static_cast<const SDK::UObject*>(it->first)) ? std::next(it) : s.aliases.erase(it);
+    s.aliases[actor] = id;
+}
+bool EnemyIsBossLike(uint64_t id) {
+    auto& s = S();
+    auto it = s.entries.find(id);
+    if (it == s.entries.end() || !Valid(it->second.enemy)) return false;
+    return IsBossLike(it->second, it->second.enemy);
 }
 
 void ActorsOfClass(SDK::UClass* cls, std::vector<SDK::AActor*>& out) {
@@ -3544,12 +4096,22 @@ void EnemySyncInit() {
     // simulator (whoever owns the enemy)
     ids.push_back(hooks::AddPre(kFnStartAttackState, OnStartAttackPre));
     ids.push_back(hooks::AddPost(kFnGetTargetPlayer, OnGetTargetPlayerPost));
+    ids.push_back(hooks::AddPre(kFnGetChaseTarget, OnGetChaseTargetPre));
+    ids.push_back(hooks::AddPost(kFnGetChaseTarget, OnGetChaseTargetPost));
+    ids.push_back(hooks::AddPost(kFnUpdateCanSeePlayer, OnUpdateCanSeePlayerPost));
     if (!s.nativeTargetHooks) {
         const bool a = hooks::AddNativePost("/Script/Engine.GameplayStatics:GetPlayerCharacter", OnNativeGetPlayer);
         const bool b = hooks::AddNativePost("/Script/Engine.GameplayStatics:GetPlayerPawn", OnNativeGetPlayer);
+        const bool l = hooks::AddNativePost("/Script/Engine.Actor:K2_GetActorLocation", OnNativeGetActorLocation);
+        const bool h = hooks::AddNativePost("/Script/Engine.Actor:GetHorizontalDistanceTo", OnNativeDistanceTo<true>);
+        const bool d = hooks::AddNativePost("/Script/Engine.Actor:GetDistanceTo", OnNativeDistanceTo<false>);
+        const bool q = hooks::AddNativePost("/Script/FB_Utils.FB_BPHelpers:ActorQuickLoc", OnNativeActorQuickLoc);
+        if (!l || !h || !d || !q)
+            QD_WARN(kTag, "boss range hooks: location {} horizontal {} distance {} quick location {}", l, h, d, q);
         s.nativeTargetHooks = a && b;
     }
     ids.push_back(hooks::AddPre(kFnEnterTrapMode, OnEnterTrapModePre));
+    ids.push_back(hooks::AddPre(kFnLocalPlayerDamage, OnLocalDamagePre));
     ids.push_back(hooks::AddPost(kFnEnterTrapMode, OnEnterTrapModePost));
     ids.push_back(hooks::AddPre(kFnActivateEnemyAI, OnActivateAiPre));
     ids.push_back(hooks::AddPost(kFnActivateEnemyAI, OnActivateAiPost));
@@ -3568,6 +4130,8 @@ void EnemySyncInit() {
     ids.push_back(hooks::AddPost(kFnTryApplyDamage, OnTryApplyDamagePost));
     // spawners: client blocks, host notes rests/resets
     for (const char* fn : kSpawnerBlocked) ids.push_back(hooks::AddPre(fn, OnSpawnerPre));
+    ids.push_back(hooks::AddPre(kFnSpawnerTeleported, OnSpawnerTeleportedPre));
+    ids.push_back(hooks::AddPre(kFnBossLeftArena, OnBossLeftArenaPre));
 
     s.ticker = gamethread::AddTicker("enemysync", [](float dt) { Tick(dt); });
 
@@ -3662,6 +4226,40 @@ void DebugDescribe(Entry& e) {
 
 }  // namespace
 
+#endif   // QD_DEV
+
+void DifficultyChanged() {
+    auto& s = S();
+    if (!s.active || !s.isHost) return;
+    s.resendHpScale = true;      // next tick: the new values go to everyone
+    ApplyScaling("difficulty");  // and the host's own enemies follow now
+}
+
+DifficultyInfo GetDifficultyInfo() {
+    const auto& s = S();
+    DifficultyInfo d;
+    d.inSession = s.active;
+    d.isHost = !s.active || s.isHost;
+    if (s.active && !s.isHost) {
+        d.players = s.hpScale.playerCount;
+        d.normal = s.hpScale.normal;
+        d.elite = s.hpScale.elite;
+        d.boss = s.hpScale.boss;
+        d.damage = s.hpScale.damage;
+        return d;
+    }
+    const int n = s.active ? std::clamp(coop::PlayerCount(), 1, net::kMaxPlayers) : 2;   // solo: show 2 players
+    const auto sc = config::CurrentScaling();
+    const float extra = static_cast<float>(n - 1);
+    d.players = n;
+    d.normal = 1.0f + sc.hp.normal * extra;
+    d.elite = 1.0f + sc.hp.elite * extra;
+    d.boss = 1.0f + sc.hp.boss * extra;
+    d.damage = 1.0f + sc.damage * extra;
+    return d;
+}
+
+#if QD_DEV
 void DebugEnemyList(const std::string& filter) {
     auto& s = S();
     const std::string f = Lower(filter);
@@ -3675,7 +4273,7 @@ void DebugEnemyList(const std::string& filter) {
     QD_INFO("edbg", "list '{}': {} of {} entries (session {}, slot {})", filter, n, s.entries.size(), s.active ? 1 : 0, s.localSlot);
 }
 
-bool DebugEnemyGoto(const std::string& filter, float dist) {
+bool DebugEnemyGoto(const std::string& filter, float dist, float angleDeg) {
     Entry* e = DebugFind(filter, false);
     SDK::ACharacter* ch = ue::LocalCharacter();
     SDK::APlayerController* pc = ue::LocalController();
@@ -3688,33 +4286,68 @@ bool DebugEnemyGoto(const std::string& filter, float dist) {
     // Only stand where there is ground: try 12 directions around the enemy (the one towards us first), trace down from
     // above the enemy, and accept a hit within 6 m of the enemy's height. The first version put players in the sea
     // next to the Whaleking's platform.
-    const float base = std::atan2(dy, dx);
-    SDK::FVector at{};
-    bool found = false;
-    for (int i = 0; i < 12 && !found; ++i) {
-        const float a = base + static_cast<float>(i) * 3.14159265f / 6.0f;
-        const SDK::FVector top(p.X + std::cos(a) * dist, p.Y + std::sin(a) * dist, p.Z + 500.0f);
-        const SDK::FVector bottom(top.X, top.Y, p.Z - 1500.0f);
+    const float base = std::atan2(dy, dx) + angleDeg * 3.14159265f / 180.0f;   // angle: another side of it
+    auto groundAt = [&](float x, float y, float& gz) {
+        const SDK::FVector top(x, y, p.Z + 500.0f);
+        const SDK::FVector bottom(x, y, p.Z - 1500.0f);
         SDK::FHitResult hit{};
         SDK::TArray<SDK::AActor*> ignore;
         const bool blocked = SDK::UKismetSystemLibrary::LineTraceSingle(ch, top, bottom, SDK::ETraceTypeQuery::TraceTypeQuery1, false,
                                                                         ignore, SDK::EDrawDebugTrace::None, &hit, true,
                                                                         SDK::FLinearColor(), SDK::FLinearColor(), 0.0f);
-        if (!blocked || !hit.bBlockingHit) continue;
-        const float gz = hit.ImpactPoint.Z;
-        if (std::fabs(gz - p.Z) > 600.0f) continue;
-        at = SDK::FVector(top.X, top.Y, gz + 110.0f);
-        found = true;
+        if (!blocked || !hit.bBlockingHit) return false;
+        gz = hit.ImpactPoint.Z;
+        return true;
+    };
+    // The floor the enemy stands on: a spot on that level first (a boss does not step down off its platform to a
+    // player below it, so it stood still and never attacked: Grave Guardian), any ground within 6 m after that.
+    // (the capsule's bottom: a trace straight down from above would hit the enemy itself)
+    float enemyFloor = p.Z;
+    bool haveFloor = false;
+    if (SDK::UCapsuleComponent* cap = e->enemy->CapsuleComponent; Valid(cap)) {
+        enemyFloor = p.Z - cap->CapsuleHalfHeight * cap->RelativeScale3D.Z;
+        haveFloor = true;
     }
+    SDK::FVector at{};
+    bool found = false;
+    float usedDist = dist;
+    // Around the Whaleking most of a ring lands in the sea: if nothing on the asked ring fits, try a closer ring,
+    // then wider ones, so the player still ends up on the nearest real ground instead of not moving at all.
+    // (no wider than 1.5x: an 80 m ring once put the host outside the King of Stone's fight)
+    // Every ring is tried on the enemy's own floor before any ring accepts other ground: a player put 3.5 m below a
+    // Mecha Knight's ledge drew it off the edge, and it fell out of the fight on the machine running it.
+    const float rings[] = {1.0f, 0.6f, 1.5f};
+    for (int pass = haveFloor ? 0 : 1; pass < 2 && !found; ++pass) {
+        for (float k : rings) {
+            if (found) break;
+            const float rd = std::max(150.0f, dist * k);
+            for (int i = 0; i < 24 && !found; ++i) {
+                const float a = base + static_cast<float>(i) * 3.14159265f / 12.0f;
+                const float x = p.X + std::cos(a) * rd, y = p.Y + std::sin(a) * rd;
+                float gz = 0;
+                if (!groundAt(x, y, gz)) continue;
+                // level with its feet is always right (the King of Stone's feet are 10 m below its centre, outside the 6 m window);
+                // otherwise within 6 m of its centre
+                if (pass == 0 && std::fabs(gz - enemyFloor) > 30.0f) continue;
+                if (pass == 1 && std::fabs(gz - p.Z) > 600.0f) continue;
+                at = SDK::FVector(x, y, gz + 110.0f);
+                usedDist = rd;
+                found = true;
+            }
+        }
+    }
+    if (found && usedDist != dist)
+        QD_INFO("edbg", "goto {}: nothing at {:.0f} cm, used a {:.0f} cm ring", ue::ClassName(e->enemy), dist, usedDist);
     if (!found) {
-        QD_WARN("edbg", "goto {}: no ground within {:.0f} cm around it, not moving", ue::ClassName(e->enemy), dist);
+        QD_WARN("edbg", "goto {} at ({:.0f},{:.0f},{:.0f}): no ground within {:.0f} cm around it, not moving", ue::ClassName(e->enemy), p.X, p.Y, p.Z, dist);
         return false;
     }
     ch->K2_SetActorLocation(at, false, nullptr, true);
     SDK::FRotator r{};
     r.Yaw = std::atan2(p.Y - at.Y, p.X - at.X) * 180.0f / 3.14159265f;
     pc->SetControlRotation(r);
-    QD_INFO("edbg", "goto {} at ({:.0f},{:.0f},{:.0f}), {:.0f} cm away", ue::ClassName(e->enemy), p.X, p.Y, p.Z, dist);
+    QD_INFO("edbg", "goto {} at ({:.0f},{:.0f},{:.0f}), {:.0f} cm away: player to ({:.0f},{:.0f},{:.0f}), enemy floor {:.0f}",
+            ue::ClassName(e->enemy), p.X, p.Y, p.Z, dist, at.X, at.Y, at.Z, enemyFloor);
     return true;
 }
 

@@ -49,12 +49,30 @@ uint16_t LocalAreaId();
 // All actors of `cls` (and subclasses) in the gameplay world. Uses UGameplayStatics::GetAllActorsOfClass with a
 // preallocated buffer, so no engine memory is leaked per call.
 void ActorsOfClass(SDK::UClass* cls, std::vector<SDK::AActor*>& out);
+// Enemy id of a live enemy actor (0 = not a registered enemy), the live actor of an id (nullptr = not here), and
+// whether this machine runs that enemy's AI. Used by HazardSync.
+uint64_t     EnemyIdOfActor(const SDK::AActor* actor);
+SDK::AActor* EnemyActorOfId(uint64_t id);
+bool         EnemyOwnedHere(uint64_t id);
+// Boss, miniboss or elite (boss bar shown, or the elite / boss tier). BossSync mirrors their hitboxes.
+bool         EnemyIsBossLike(uint64_t id);
+// Adds a boss spawns while it fights (Necronomicon zombies, Whaleking fish) have no spawner, so their id is a hash of
+// their object path, and runtime object names differ per machine. HazardSync copies an add from the boss's owner to
+// the others and aliases the copy to the owner's id, so the add is synced like any other enemy.
+uint64_t     EnemyIdForNewActor(const SDK::AActor* actor);   // the id a spawner-less enemy gets here
+void         EnemySyncAlias(const SDK::AActor* actor, uint64_t id);
+
+// Difficulty (host's choice, see config::Scaling): call after the host changes it; the info is what is in effect
+// here (a client: what the host sent).
+void DifficultyChanged();
+struct DifficultyInfo { bool inSession = false, isHost = true; int players = 1; float normal = 1, elite = 1, boss = 1, damage = 1; };
+DifficultyInfo GetDifficultyInfo();
 
 #if QD_DEV
 // ---- test tooling (dev flavour only; debug/DevCommands.cpp). `filter` = case-insensitive part of the enemy's class or
 // ---- actor name; the nearest match to the local player is used. Results go to the log with tag [edbg].
 void DebugEnemyList(const std::string& filter);                 // one line per matching enemy
-bool DebugEnemyGoto(const std::string& filter, float dist);     // teleport next to it, facing it
+bool DebugEnemyGoto(const std::string& filter, float dist, float angleDeg = 0);   // teleport next to it, facing it (angle: from another side)
 void DebugEnemyHp(const std::string& filter, float fraction);   // owner only: HP = fraction x max
 void DebugEnemyHit(const std::string& filter, float damage);    // a hit by the local player (routed like a real one)
 void DebugEnemyWake(const std::string& filter);                 // ActivateTrap on our copy (like walking up to it)

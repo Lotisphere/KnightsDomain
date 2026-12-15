@@ -435,12 +435,13 @@ std::vector<uint8_t> Encode(const MsgHpScale& m) {
     w.F32(m.elite);
     w.F32(m.boss);
     w.U8(m.playerCount);
+    w.F32(m.damage);
     return w.Take();
 }
 bool Decode(const uint8_t* data, size_t size, MsgHpScale& out) {
     return DecodeInto(data, size, MsgType::HpScale, out, [](ByteReader& r, MsgHpScale& m) {
         return r.F32(m.normal) && r.F32(m.elite) && r.F32(m.boss) && r.U8(m.playerCount) && m.playerCount >= 1 &&
-               m.playerCount <= kMaxPlayers;
+               m.playerCount <= kMaxPlayers && r.F32(m.damage);
     });
 }
 
@@ -454,6 +455,106 @@ std::vector<uint8_t> Encode(const MsgSummon& m) {
 bool Decode(const uint8_t* data, size_t size, MsgSummon& out) {
     return DecodeInto(data, size, MsgType::Summon, out, [](ByteReader& r, MsgSummon& m) {
         return ReadVec(r, m.pos) && r.F32(m.yaw) && r.Str(m.areaName);
+    });
+}
+
+std::vector<uint8_t> Encode(const MsgHazard& m) {
+    ByteWriter w = Begin(MsgType::Hazard, 56 + m.classPath.size());
+    w.U64(m.enemyId);
+    w.U8(m.ownerSlot);
+    w.U8(m.flags);
+    w.Str(m.classPath);
+    WriteVec(w, m.pos);
+    WriteVec(w, m.rot);
+    WriteVec(w, m.scale);
+    w.U32(m.layout);
+    const size_t n = m.vars.size() <= kMaxHazardVarBytes ? m.vars.size() : 0;
+    w.U16(static_cast<uint16_t>(n));
+    for (size_t i = 0; i < n; ++i) w.U8(m.vars[i]);
+    for (uint32_t g : m.guid) w.U32(g);
+    return w.Take();
+}
+bool Decode(const uint8_t* data, size_t size, MsgHazard& out) {
+    return DecodeInto(data, size, MsgType::Hazard, out, [](ByteReader& r, MsgHazard& m) {
+        uint16_t n = 0;
+        if (!(r.U64(m.enemyId) && r.U8(m.ownerSlot) && m.ownerSlot < kMaxPlayers && r.U8(m.flags) && r.Str(m.classPath) &&
+              m.classPath.size() <= kMaxClassPathBytes && ReadVec(r, m.pos) && ReadVec(r, m.rot) && ReadVec(r, m.scale) &&
+              r.U32(m.layout) && r.U16(n) && n <= kMaxHazardVarBytes))
+            return false;
+        m.vars.resize(n);
+        for (auto& b : m.vars)
+            if (!r.U8(b)) return false;
+        for (auto& g : m.guid)
+            if (!r.U32(g)) return false;
+        return true;
+    });
+}
+
+std::vector<uint8_t> Encode(const MsgCall& m) {
+    ByteWriter w = Begin(MsgType::Call, 40 + m.actorPath.size() + m.fnPath.size() + m.params.size());
+    w.U8(m.ownerSlot);
+    w.U8(m.target);
+    w.U64(m.enemyId);
+    w.Str(m.actorPath);
+    w.Str(m.fnPath);
+    WriteVec(w, m.senderPos);
+    const size_t n = m.params.size() <= kMaxCallParamBytes ? m.params.size() : 0;
+    w.U16(static_cast<uint16_t>(n));
+    for (size_t i = 0; i < n; ++i) w.U8(m.params[i]);
+    return w.Take();
+}
+bool Decode(const uint8_t* data, size_t size, MsgCall& out) {
+    return DecodeInto(data, size, MsgType::Call, out, [](ByteReader& r, MsgCall& m) {
+        uint16_t n = 0;
+        if (!(r.U8(m.ownerSlot) && m.ownerSlot < kMaxPlayers && r.U8(m.target) && m.target <= kCallEnemy &&
+              r.U64(m.enemyId) && r.Str(m.actorPath) && m.actorPath.size() <= kMaxCallPathBytes && r.Str(m.fnPath) &&
+              m.fnPath.size() <= kMaxCallPathBytes && ReadVec(r, m.senderPos) && r.U16(n) && n <= kMaxCallParamBytes))
+            return false;
+        m.params.resize(n);
+        for (auto& b : m.params)
+            if (!r.U8(b)) return false;
+        return true;
+    });
+}
+
+std::vector<uint8_t> Encode(const MsgParty& m) {
+    ByteWriter w = Begin(MsgType::Party, 40 + m.text.size() + m.items.size() * 64);
+    w.U8(static_cast<uint8_t>(m.kind));
+    w.U8(m.fromSlot);
+    w.U8(m.toSlot);
+    w.U32(m.id);
+    w.U32(static_cast<uint32_t>(m.arg));
+    w.U32(static_cast<uint32_t>(m.a));
+    WriteVec(w, m.pos);
+    w.Str(m.text.size() <= kMaxPartyText ? m.text : std::string());
+    const size_t n = m.items.size() <= kMaxPartyItems ? m.items.size() : 0;
+    w.U8(static_cast<uint8_t>(n));
+    for (size_t i = 0; i < n; ++i) {
+        w.Str(m.items[i].path.size() <= kMaxItemPathBytes ? m.items[i].path : std::string());
+        w.U32(static_cast<uint32_t>(m.items[i].count));
+    }
+    return w.Take();
+}
+bool Decode(const uint8_t* data, size_t size, MsgParty& out) {
+    return DecodeInto(data, size, MsgType::Party, out, [](ByteReader& r, MsgParty& m) {
+        uint8_t kind = 0, n = 0;
+        uint32_t arg = 0, a = 0;
+        if (!(r.U8(kind) && ((kind >= 1 && kind <= 4) || (kind >= 10 && kind <= 17)) && r.U8(m.fromSlot) &&
+              m.fromSlot < kMaxPlayers && r.U8(m.toSlot) && (m.toSlot < kMaxPlayers || m.toSlot == kPartyAll) &&
+              r.U32(m.id) && r.U32(arg) && r.U32(a) && ReadVec(r, m.pos) && r.Str(m.text) &&
+              m.text.size() <= kMaxPartyText && r.U8(n) && n <= kMaxPartyItems))
+            return false;
+        m.kind = static_cast<PartyKind>(kind);
+        m.arg = static_cast<int32_t>(arg);
+        m.a = static_cast<int32_t>(a);
+        m.items.resize(n);
+        for (auto& it : m.items) {
+            uint32_t c = 0;
+            if (!(r.Str(it.path) && it.path.size() <= kMaxItemPathBytes && r.U32(c))) return false;
+            it.count = static_cast<int32_t>(c);
+            if (it.count < 0 || it.count > 9999) return false;
+        }
+        return true;
     });
 }
 
