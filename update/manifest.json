@@ -1,19 +1,19 @@
 {
-  "version": "1.0.6",
+  "version": "1.0.7",
   "files": [
     {
       "path": "KnightsDomain/KnightsDomain.dll",
-      "sha256": "dbe4d2b81ceea63b4eb7dfccfe46ae9cafe357d1aa4e65a9cf8fd79d8feb88f5",
-      "size": 1760768,
-      "github": "https://github.com/Lotisphere/KnightsDomain/releases/download/v1.0.6/KnightsDomain.dll",
-      "mirror": "https://kd.mangolotis.com/update/1.0.6/KnightsDomain.dll"
+      "sha256": "ae5ecf8434e9f270297045368e1349c8488ddf427a202df0c1f6419838ff7a39",
+      "size": 1763840,
+      "github": "https://github.com/Lotisphere/KnightsDomain/releases/download/v1.0.7/KnightsDomain.dll",
+      "mirror": "https://kd.mangolotis.com/update/1.0.7/KnightsDomain.dll"
     },
     {
       "path": "xinput1_3.dll",
-      "sha256": "c3415f62f31b1c033b80d7acb36ec15a755e3380d002c62e95b78ff8e6709dc1",
+      "sha256": "b99142fbd934d9e50e45c2ff1c9c75360cd895d2766caaa8eb7e9e67be0fb144",
       "size": 140288,
-      "github": "https://github.com/Lotisphere/KnightsDomain/releases/download/v1.0.6/xinput1_3.dll",
-      "mirror": "https://kd.mangolotis.com/update/1.0.6/xinput1_3.dll"
+      "github": "https://github.com/Lotisphere/KnightsDomain/releases/download/v1.0.7/xinput1_3.dll",
+      "mirror": "https://kd.mangolotis.com/update/1.0.7/xinput1_3.dll"
     }
   ]
 }
